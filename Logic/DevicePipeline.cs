@@ -49,12 +49,35 @@ namespace Logic
 			if (request == null || request.data_ids == null || request.data_ids.Count == 0)
 				throw new InvalidOperationException($"No project data found in '{sqlSourceTable}' table.");
 
+			return await RunAsync(sqlReader, client, logic, sqlQuotaTable, request, sqlOutputJson, callbacks);
+		}
+
+		// Same pipeline, but the caller supplies the device list instead of having it read from
+		// the source table — for a hand-typed list of device IDs, or any other source the SQL
+		// loader doesn't cover. Steps 2 onward are identical to the overload above.
+		//
+		// request.customer_code must have a quota pattern in sqlQuotaTable; request.project_code
+		// is the label the results are saved under.
+		public static async Task<DevicePipelineResult> RunAsync(
+			PythonSQL sqlReader,
+			IPredictionClient client,
+			LogicAssignment logic,
+			string sqlQuotaTable,
+			DevicePredictRequest request,
+			string sourceDescription = "",
+			DevicePipelineCallbacks? callbacks = null)
+		{
+			callbacks ??= new DevicePipelineCallbacks();
+
+			if (request == null || request.data_ids == null || request.data_ids.Count == 0)
+				throw new InvalidOperationException("No device IDs were supplied.");
+
 			request.data_ids = request.data_ids
 				.Select(id => id.Replace("﻿", "").Trim())
 				.Where(id => !string.IsNullOrEmpty(id))
 				.ToList();
 
-			callbacks.OnProjectLoaded?.Invoke(request, sqlOutputJson);
+			callbacks.OnProjectLoaded?.Invoke(request, sourceDescription);
 
 			// ── STEP 2: Predict device type ───────────────────────────────────────────
 			var sw = Stopwatch.StartNew();

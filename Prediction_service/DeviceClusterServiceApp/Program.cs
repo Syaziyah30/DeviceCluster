@@ -81,9 +81,13 @@ internal static class Program
             var sqlReader = new PythonSQL(sqlConn);
             var logic = new LogicAssignment(sqlConn, SQL_REVIEW_QUEUE_TABLE, SQL_ASSIGNMENT_TABLE);
 
-            // ProjectCode picks which project's rows to pull from the shared SQL table.
-            // Pass it as an argument for automation, or leave it off to choose from a list.
+            // Where the device IDs come from:
+            //   - ProjectCode passed as an argument (automation) -> default source table
+            //   - otherwise an interactive menu: pick a listed project, look up any
+            //     project code (optionally in another table), or type device IDs by hand.
             string projectCode;
+            string sourceTable = SQL_SOURCE_TABLE;
+            DevicePredictRequest? manualRequest = null;
 
             if (!string.IsNullOrWhiteSpace(projectCodeArg))
             {
@@ -96,17 +100,22 @@ internal static class Program
             }
             else
             {
-                var availableProjects = await sqlReader.ListAvailableProjectsAsync(SQL_SOURCE_TABLE);
-                Console.WriteLine("Project Available:");
-                foreach (var (code, customer) in availableProjects)
-                    Console.WriteLine($"  {code} ({customer})");
-                Console.WriteLine();
+                var selection = await ChooseInputAsync(sqlReader, sqlConn);
+                if (selection is null)
+                {
+                    Console.WriteLine("Exited - nothing was processed.");
+                    return 0;
+                }
 
-                projectCode = PromptRequiredText("Enter Project Code to process: ")
-                    ?? throw new InvalidOperationException("Project Code is required.");
+                projectCode = selection.ProjectCode;
+                sourceTable = selection.SourceTable;
+                manualRequest = selection.Manual;
             }
 
-            Console.WriteLine($"[Step 1/6] Loading reference data for project '{projectCode}' from SQL Server...");
+            if (manualRequest is null)
+                Console.WriteLine($"[Step 1/6] Loading reference data for project '{projectCode}' from SQL Server ({sourceTable})...");
+            else
+                Console.WriteLine($"[Step 1/6] Using {manualRequest.data_ids.Count} device ID(s) typed in for project '{projectCode}'...");
 
             var total = Stopwatch.StartNew();
 
@@ -125,7 +134,8 @@ internal static class Program
             {
                 OnProjectLoaded = (req, outputPath) =>
                 {
-                    Console.WriteLine($"[Step 1/6] Reference data saved \u2192 {outputPath}\n");
+                    if (!string.IsNullOrEmpty(outputPath))
+                        Console.WriteLine($"[Step 1/6] Reference data saved \u2192 {outputPath}\n");
                     Console.WriteLine($"[Step 1/6] Project detected : {req.project_code} ({req.customer_code})");
                     Console.WriteLine($"[Step 1/6] Loaded {req.data_ids.Count} device IDs\n");
                 },
@@ -191,10 +201,15 @@ internal static class Program
                 }
             };
 
-            var result = await DevicePipeline.RunAsync(
-                sqlReader, predictionClient, logic,
-                SQL_SOURCE_TABLE, SQL_QUOTA_TABLE, SQL_OUTPUT_DIR,
-                projectCode, callbacks);
+            var result = manualRequest is null
+                ? await DevicePipeline.RunAsync(
+                    sqlReader, predictionClient, logic,
+                    sourceTable, SQL_QUOTA_TABLE, SQL_OUTPUT_DIR,
+                    projectCode, callbacks)
+                : await DevicePipeline.RunAsync(
+                    sqlReader, predictionClient, logic,
+                    SQL_QUOTA_TABLE, manualRequest,
+                    callbacks: callbacks);
 
             var assigned = result.AssignedDevices;
             var unknownPrediction = result.UnknownPredictionDevices;
@@ -316,7 +331,7 @@ internal static class Program
     }
 
     // Keeps asking until non-blank input, or returns null if the user types "E" to exit.
-    private static string? PromptRequiredText(string prompt)
+    private static string? PromptRequiredText(string prompt, string fieldName = "Project Code")
     {
         while (true)
         {
@@ -329,8 +344,168 @@ internal static class Program
                 return input.ToUpper();
             }
 
-            Console.WriteLine("[OUTPUT RESULT] Invalid input. Project Code cannot be blank. (Type E to exit)\n");
+            Console.WriteLine($"[OUTPUT RESULT] Invalid input. {fieldName} cannot be blank. (Type E to go back)\n");
         }
+    }
+
+    // ── INPUT MENU ────────────────────────────────────────────────────────
+
+    // What the user chose. Manual is set only for option 3; for options 1 and 2 the
+    // pipeline reads the devices from SourceTable by ProjectCode.
+    private sealed record InputSelection(string ProjectCode, string SourceTable, DevicePredictRequest? Manual);
+
+    // Table names are spliced into SQL text (they cannot be parameters), so anything typed
+    // at the prompt is limited to plain identifiers: dbo.MyTable, [dbo].[MyTable], MyTable.
+    private static readonly System.Text.RegularExpressions.Regex SafeTableName =
+        new(@"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$|^\[[^\[\]]+\](\.\[[^\[\]]+\])?$");
+
+    // Returns null when the user chooses to exit. Typing E at any sub-prompt goes back here.
+    private static async Task<InputSelection?> ChooseInputAsync(PythonSQL sqlReader, string sqlConn)
+    {
+        while (true)
+        {
+            Console.WriteLine("How do you want to select the devices?");
+            Console.WriteLine($"  1) Pick an available project   (projects already in {SQL_SOURCE_TABLE})");
+            Console.WriteLine( "  2) Enter a project code        (look up any project in SQL, optionally in another table)");
+            Console.WriteLine( "  3) Type a list of device IDs   (no SQL lookup; you give the customer + project code)");
+            Console.WriteLine( "  E) Exit");
+            Console.WriteLine();
+            Console.Write("Choice: ");
+
+            string choice = ReadLineOrFail().Trim().ToUpper();
+            Console.WriteLine();
+
+            InputSelection? selection = choice switch
+            {
+                "1" => await ChooseListedProjectAsync(sqlReader),
+                "2" => await ChooseLookupProjectAsync(sqlReader),
+                "3" => await ChooseManualDevicesAsync(sqlConn),
+                "E" => null,
+                _ => Invalid()
+            };
+
+            if (choice == "E") return null;
+            if (selection is not null) return selection;
+            Console.WriteLine();
+
+            static InputSelection? Invalid()
+            {
+                Console.WriteLine("[OUTPUT RESULT] Please enter 1, 2, 3 or E.");
+                return null;
+            }
+        }
+    }
+
+    // Option 1: show what is in the default table and accept only a code from that list.
+    private static async Task<InputSelection?> ChooseListedProjectAsync(PythonSQL sqlReader)
+    {
+        var projects = await sqlReader.ListAvailableProjectsAsync(SQL_SOURCE_TABLE);
+        if (projects.Count == 0)
+        {
+            Console.WriteLine($"[OUTPUT RESULT] No projects found in {SQL_SOURCE_TABLE}.");
+            return null;
+        }
+
+        Console.WriteLine("Project Available:");
+        foreach (var (code, customer) in projects)
+            Console.WriteLine($"  {code} ({customer})");
+        Console.WriteLine();
+
+        while (true)
+        {
+            string? code = PromptRequiredText("Enter Project Code to process (E = back): ");
+            if (code is null) return null;
+
+            if (projects.Any(p => p.ProjectCode.Equals(code, StringComparison.OrdinalIgnoreCase)))
+                return new InputSelection(code, SQL_SOURCE_TABLE, null);
+
+            Console.WriteLine($"[OUTPUT RESULT] '{code}' is not in the list above. Try again, or use option 2 to look it up.\n");
+        }
+    }
+
+    // Option 2: any project code, checked against SQL before the pipeline starts so a typo
+    // fails here with a clear message instead of after the service has been called.
+    private static async Task<InputSelection?> ChooseLookupProjectAsync(PythonSQL sqlReader)
+    {
+        string? code = PromptRequiredText("Enter the Project Code (E = back): ");
+        if (code is null) return null;
+
+        Console.Write($"Source table [Enter = {SQL_SOURCE_TABLE}]: ");
+        string table = ReadLineOrFail().Trim();
+        if (table.Length == 0) table = SQL_SOURCE_TABLE;
+
+        if (!SafeTableName.IsMatch(table))
+        {
+            Console.WriteLine("[OUTPUT RESULT] That is not a valid table name (use e.g. dbo.MyTable).");
+            return null;
+        }
+
+        try
+        {
+            var projects = await sqlReader.ListAvailableProjectsAsync(table);
+            if (projects.Any(p => p.ProjectCode.Equals(code, StringComparison.OrdinalIgnoreCase)))
+                return new InputSelection(code, table, null);
+
+            Console.WriteLine($"[OUTPUT RESULT] Project '{code}' was not found in {table} ({projects.Count} project(s) there).");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[OUTPUT RESULT] Could not read {table}: {ex.Message}");
+            Console.WriteLine("                The table needs the columns ProjectCode, CustomerCode and DataIds.");
+        }
+        return null;
+    }
+
+    // Option 3: customer + project label + pasted device IDs. The customer is checked against
+    // the quota table now, because the pipeline cannot allocate clusters without its pattern.
+    private static async Task<InputSelection?> ChooseManualDevicesAsync(string sqlConn)
+    {
+        string? customer = PromptRequiredText("Customer code, e.g. OILTEK (E = back): ", "Customer code");
+        if (customer is null) return null;
+
+        try
+        {
+            await QuotaCatalog.LoadQuotasFromDbAsync(sqlConn, SQL_QUOTA_TABLE, customer);
+        }
+        catch (InvalidOperationException)
+        {
+            Console.WriteLine($"[OUTPUT RESULT] No quota pattern for customer '{customer}' in {SQL_QUOTA_TABLE}. " +
+                              "Add one first, or use a customer that has one.");
+            return null;
+        }
+
+        string? project = PromptRequiredText("Project code to save the results under (E = back): ");
+        if (project is null) return null;
+
+        Console.WriteLine("Paste or type device IDs - separate with spaces, commas or new lines.");
+        Console.WriteLine("Finish with an empty line:");
+
+        var ids = new List<string>();
+        while (true)
+        {
+            string line = ReadLineOrFail().Trim();
+            if (line.Length == 0)
+            {
+                if (ids.Count > 0) break;
+                Console.WriteLine("[OUTPUT RESULT] Enter at least one device ID (or type E to go back).");
+                continue;
+            }
+            if (line.Equals("E", StringComparison.OrdinalIgnoreCase) && ids.Count == 0) return null;
+
+            ids.AddRange(line.Split(new[] { ' ', ',', ';', '\t' }, StringSplitOptions.RemoveEmptyEntries));
+        }
+
+        var distinct = ids.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        int dupes = ids.Count - distinct.Count;
+        Console.WriteLine($"\n{distinct.Count} device ID(s) accepted" + (dupes > 0 ? $" ({dupes} duplicate(s) ignored)." : "."));
+        Console.WriteLine("Note: results are saved to the output tables under this customer and project code.\n");
+
+        return new InputSelection(project, SQL_SOURCE_TABLE, new DevicePredictRequest
+        {
+            project_code = project,
+            customer_code = customer,
+            data_ids = distinct
+        });
     }
 
     private static void Compare(string projectCode, int assigned, int unknown, int unallocated)
