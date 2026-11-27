@@ -115,7 +115,7 @@ internal static class Program
             if (manualRequest is null)
                 Console.WriteLine($"[Step 1/6] Loading reference data for project '{projectCode}' from SQL Server ({sourceTable})...");
             else
-                Console.WriteLine($"[Step 1/6] Using {manualRequest.data_ids.Count} device ID(s) typed in for project '{projectCode}'...");
+                Console.WriteLine($"[Step 1/6] Using {manualRequest.data_ids.Count} device ID(s) from the JSON file for project '{projectCode}'...");
 
             var total = Stopwatch.StartNew();
 
@@ -367,7 +367,7 @@ internal static class Program
             Console.WriteLine("How do you want to select the devices?");
             Console.WriteLine($"  1) Pick an available project   (projects already in {SQL_SOURCE_TABLE})");
             Console.WriteLine( "  2) Enter a project code        (Any project available in SQL, optionally in another table)");
-            Console.WriteLine( "  3) Type a list of device IDs   (State the customer name + project code + DeviceID)");
+            Console.WriteLine( "  3) Upload a JSON file          (project code + customer code + device IDs in one .json file)");
             Console.WriteLine( "  E) Exit");
             Console.WriteLine();
             Console.Write("Choice: ");
@@ -379,7 +379,7 @@ internal static class Program
             {
                 "1" => await ChooseListedProjectAsync(sqlReader),
                 "2" => await ChooseLookupProjectAsync(sqlReader),
-                "3" => await ChooseManualDevicesAsync(sqlConn),
+                "3" => await ChooseJsonFileAsync(sqlConn),
                 "E" => null,
                 _ => Invalid()
             };
@@ -456,56 +456,57 @@ internal static class Program
         return null;
     }
 
-    // Option 3: customer + project label + pasted device IDs. The customer is checked against
-    // the quota table now, because the pipeline cannot allocate clusters without its pattern.
-    private static async Task<InputSelection?> ChooseManualDevicesAsync(string sqlConn)
+    // Option 3: read the devices from a JSON file the user points at. The file carries the
+    // project code, customer code and device IDs (same shape as a {project}_devices.json).
+    // The customer is checked against the quota table now, because the pipeline cannot
+    // allocate clusters without its pattern.
+    private static async Task<InputSelection?> ChooseJsonFileAsync(string sqlConn)
     {
-        string? customer = PromptRequiredText("Customer code, e.g. OILTEK (E = back): ", "Customer code");
-        if (customer is null) return null;
+        Console.WriteLine("The JSON file must look like this:");
+        Console.WriteLine($"  {DeviceRequestJson.ExpectedFormat}");
+        Console.WriteLine();
 
-        try
-        {
-            await QuotaCatalog.LoadQuotasFromDbAsync(sqlConn, SQL_QUOTA_TABLE, customer);
-        }
-        catch (InvalidOperationException)
-        {
-            Console.WriteLine($"[OUTPUT RESULT] No quota pattern for customer '{customer}' in {SQL_QUOTA_TABLE}. " +
-                              "Add one first, or use a customer that has one.");
-            return null;
-        }
-
-        string? project = PromptRequiredText("Project code to save the results under (E = back): ");
-        if (project is null) return null;
-
-        Console.WriteLine("Paste or type device IDs - separate with spaces, commas or new lines.");
-        Console.WriteLine("Finish with an empty line:");
-
-        var ids = new List<string>();
         while (true)
         {
-            string line = ReadLineOrFail().Trim();
-            if (line.Length == 0)
+            Console.Write("Path to the JSON file (E = back): ");
+            string path = ReadLineOrFail().Trim().Trim('"');   // Explorer's "Copy as path" adds quotes
+
+            if (path.Length == 0) continue;
+            if (path.Equals("E", StringComparison.OrdinalIgnoreCase)) return null;
+
+            if (!File.Exists(path))
             {
-                if (ids.Count > 0) break;
-                Console.WriteLine("[OUTPUT RESULT] Enter at least one device ID (or type E to go back).");
+                Console.WriteLine($"[OUTPUT RESULT] File not found: {path}\n");
                 continue;
             }
-            if (line.Equals("E", StringComparison.OrdinalIgnoreCase) && ids.Count == 0) return null;
 
-            ids.AddRange(line.Split(new[] { ' ', ',', ';', '\t' }, StringSplitOptions.RemoveEmptyEntries));
+            DevicePredictRequest request;
+            try
+            {
+                request = DeviceRequestJson.Parse(await File.ReadAllTextAsync(path));
+            }
+            catch (FormatException ex)
+            {
+                Console.WriteLine($"[OUTPUT RESULT] {ex.Message}\n");
+                continue;
+            }
+
+            try
+            {
+                await QuotaCatalog.LoadQuotasFromDbAsync(sqlConn, SQL_QUOTA_TABLE, request.customer_code);
+            }
+            catch (InvalidOperationException)
+            {
+                Console.WriteLine($"[OUTPUT RESULT] No quota pattern for customer '{request.customer_code}' in {SQL_QUOTA_TABLE}. " +
+                                  "Add one first, or fix the customer_code in the file.\n");
+                continue;
+            }
+
+            Console.WriteLine($"\nRead {request.data_ids.Count} device ID(s) for project '{request.project_code}' ({request.customer_code}).");
+            Console.WriteLine("Note: results are saved to the output tables under this customer and project code.\n");
+
+            return new InputSelection(request.project_code, SQL_SOURCE_TABLE, request);
         }
-
-        var distinct = ids.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        int dupes = ids.Count - distinct.Count;
-        Console.WriteLine($"\n{distinct.Count} device ID(s) accepted" + (dupes > 0 ? $" ({dupes} duplicate(s) ignored)." : "."));
-        Console.WriteLine("Note: results are saved to the output tables under this customer and project code.\n");
-
-        return new InputSelection(project, SQL_SOURCE_TABLE, new DevicePredictRequest
-        {
-            project_code = project,
-            customer_code = customer,
-            data_ids = distinct
-        });
     }
 
     private static void Compare(string projectCode, int assigned, int unknown, int unallocated)

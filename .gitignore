@@ -381,3 +381,6 @@ DeviceCluster-handoff.zip
 
 # Office lock files (created while a document is open)
 ~$*
+
+# XenAPI publish output (rebuilt by Prediction_service/XenAPI/deploy/publish-xenapi.ps1)
+artifacts/

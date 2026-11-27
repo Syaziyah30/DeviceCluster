@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <AssemblyName>XenAPI</AssemblyName>
+    <RootNamespace>XenAPI</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Lets the same exe run as a Windows service (starts at boot, restarts on failure). -->
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
+  </ItemGroup>
+
+  <!-- ProjectReference, not HintPath — a stale DLL can never be picked up. -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\Logic\Logic.csproj" />
+    <ProjectReference Include="..\..\Model\Model.csproj" />
+  </ItemGroup>
+
+</Project>
