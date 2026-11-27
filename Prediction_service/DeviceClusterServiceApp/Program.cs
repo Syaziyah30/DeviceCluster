@@ -366,8 +366,8 @@ internal static class Program
         {
             Console.WriteLine("How do you want to select the devices?");
             Console.WriteLine($"  1) Pick an available project   (projects already in {SQL_SOURCE_TABLE})");
-            Console.WriteLine( "  2) Enter a project code        (look up any project in SQL, optionally in another table)");
-            Console.WriteLine( "  3) Type a list of device IDs   (no SQL lookup; you give the customer + project code)");
+            Console.WriteLine( "  2) Enter a project code        (Any project available in SQL, optionally in another table)");
+            Console.WriteLine( "  3) Type a list of device IDs   (State the customer name + project code + DeviceID)");
             Console.WriteLine( "  E) Exit");
             Console.WriteLine();
             Console.Write("Choice: ");
